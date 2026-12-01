@@ -247,10 +247,11 @@ def run_asa_3p5d(
             print(f'    TSV assign:   {tsv_assign}')
             print(f'    Base attach router (bottom layer): {base_attach}')
         else:
-            core_to_router, base_attach = best[idx]
+            core_to_router, base_attach = best[idx][:2]
             print(f"  {chip['name']} (2.5D): VL={chip['vl_coord']}, range={chip['range']}")
             print(f'    Core->Router: {core_to_router}')
             print(f'    Base attach router (local interposer): {base_attach}')
+            print(f'    Base attach routers (2D chiplets): {best[idx][2]}')
 
     particle_path = particle_output_path(graph_name)
     sa.write_particle_file(

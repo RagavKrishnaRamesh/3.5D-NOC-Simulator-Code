@@ -67,6 +67,23 @@ means:
 
 The code supports non-square chiplets such as `4 x 2` or `2 x 4`.
 
+Base and local 2.5D interposers also support rectangles. Their rows and columns
+are computed dynamically from the chiplet footprints and `MIN_INTERPOSER_GAP`.
+The planner chooses the smallest-area shelf layout, preferring the more compact
+shape when areas tie. For example, two `2 x 2` chiplets with a one-cell gap use
+a `2 x 5` local interposer. A single unit still needs no global base interposer.
+
+A 2.5D particle gene is
+`[core_to_router, base_attach_router, chiplet_base_attach_routers]`.
+The final list selects one router on each individual 2D chiplet, in chiplet
+range order. Each router uses local row-major indexing, `y * chip_cols + x`.
+The optimizer searches these choices and projects each attachment onto its
+chiplet's footprint on the local interposer. JSON also records each selection
+as `base_attach_router` within `interposer.chiplets`, together with its
+`footprint_origin` and selected interposer `attach_coord`. Both YAML generators
+use these choices. Older particles without the list keep bottom-right chiplet
+attachments and retain their saved interposer dimensions.
+
 ## Common Examples
 
 GA, Graph 4, mixed 3D + 2.5D:

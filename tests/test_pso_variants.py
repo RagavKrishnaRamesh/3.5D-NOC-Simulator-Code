@@ -306,10 +306,11 @@ class PsoVariantTests(unittest.TestCase):
         from native_3d_mesh import run_all_graphs_pso_3p5d as base_batch
         from native_3d_mesh import run_all_graphs_pso_dp_3p5d as dp_batch
         from native_3d_mesh import run_all_graphs_pso_ql_3p5d as ql_batch
-        graph_count = len(list((ROOT / "Graphs").glob("Graph*.txt")))
+        graph_count = len(list((Path.cwd() / "Graphs").glob("Graph*.txt")))
         for batch, algorithm in ((base_batch, "PSO"), (dp_batch, "PSO_DP"), (ql_batch, "PSO_QL")):
             with self.subTest(algorithm=algorithm):
-                with patch.object(runner, "ALGORITHMS", []), patch.object(runner, "DRY_RUN", True), \
+                with patch.object(runner, "REPO_ROOT", Path.cwd()), \
+                     patch.object(runner, "ALGORITHMS", []), patch.object(runner, "DRY_RUN", True), \
                      patch.object(runner, "batch_lock", return_value=nullcontext()), \
                      patch.object(runner, "build_command", wraps=runner.build_command) as build, \
                      patch.object(sys, "argv", ["batch", "--results-start-time", "20261028_120000"]), \
@@ -320,24 +321,28 @@ class PsoVariantTests(unittest.TestCase):
         self.assertIs(run_pipeline.run_pso_dp_3p5d, dp.run_pso_3p5d)
         self.assertIs(run_pipeline.run_pso_ql_3p5d, ql.run_pso_3p5d)
 
-    def test_native_2p5d_attachment_matches_optimizer_corner(self):
+    def test_native_2p5d_attachment_matches_selected_particle_routers(self):
         import generate_yaml
         from native_3d_mesh.generate_yaml_mesh import _build_mesh_graph_native_3d
         layout, total = plain.build_topology(2,2,2,2,1,1)
         coords = plain.assign_router_coordinates(total)
         particle = plain.Particle3p5d(layout, coords, self.edge_file([]), list(range(total)), evaluate_initial=False)
+        particle.state[1][2] = [0, 2]
         plain.write_particle_file("particle.json", "Graph3", 2,2,2,2,1,1,
                                    particle.state, layout, 0,0,0,0,0)
         data = json.loads(Path("particle.json").read_text())
         for build in (_build_mesh_graph_native_3d, generate_yaml._build_mesh_graph):
             _, _, base, _, meshes, links = build(data)
             attachments = []
+            interposer_routers = []
             for link in links:
                 child = meshes[link["child"]]
                 parent = meshes[link["parent"]]
                 if link["parent"] != base and parent["dim_x"] > 2 and child["dim_z"] == 1:
                     attachments.append(link["child_router"])
-            self.assertEqual(attachments, [3, 3])
+                    interposer_routers.append(link["parent_router"])
+            self.assertEqual(attachments, [0, 2])
+            self.assertEqual(interposer_routers, [0, 8])
 
     def test_dense_graph_cost_is_bounded_by_normalizer(self):
         for model in (plain, dp):

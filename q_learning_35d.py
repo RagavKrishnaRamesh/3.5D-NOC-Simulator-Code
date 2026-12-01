@@ -126,9 +126,7 @@ def _mutate_move_attach(child, chiplet_layout):
         routers_per_level = chip["no_routers"] // chip["no_levels"]
         child[chip_idx][3] = random.randrange(routers_per_level)
     else:
-        local_rows = chip["interposer"]["rows"]
-        local_cols = chip["interposer"]["cols"]
-        child[chip_idx][1] = random.randrange(local_rows * local_cols)
+        sa.mutate_chiplet_attachment(child[chip_idx], chip, sa.CHIP_ROWS * sa.CHIP_COLS, random)
 
 
 def _apply_action(chromosome, action, chiplet_layout, router_coordinates, edge_set_file):

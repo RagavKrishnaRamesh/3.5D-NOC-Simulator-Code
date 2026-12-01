@@ -6,7 +6,7 @@ This document describes the three optimizers in the Full-Pipeline release. Each 
 
 ### Application graph and topology
 
-The input gives the number of application cores followed by a weighted communication matrix. The optimizer extracts upper-triangular, nonzero entries as an edge set `E`. Each edge `(i, j)` carries bandwidth `b_ij`. The topology combines 3D stacks of planar meshes and 2.5D complexes of planar chiplets on local interposers. Multiple units are connected by a shared base interposer. A single unit has no shared base interposer.
+The input gives the number of application cores followed by a weighted communication matrix. The optimizer extracts upper-triangular, nonzero entries as an edge set `E`. Each edge `(i, j)` carries bandwidth `b_ij`. The topology combines 3D stacks of planar meshes and 2.5D complexes of planar chiplets on local interposers. Multiple units are connected by a shared base interposer. Base and local interposers use dynamically sized rectangles: the planner minimizes shelf-layout area while retaining chiplet orientation and required gaps, then prefers compactness when areas tie. A single unit has no shared base interposer.
 
 For a plane with `R` rows and `C` columns, stack height `H`, complex width `W`, and unit counts `n_3D` and `n_2.5D`, core capacity is
 
@@ -19,7 +19,7 @@ Core IDs form a global permutation over the available router slots. The mapping 
 ### Particle representation and initialization
 
 - **3D stack gene.** A slice of the core permutation, a binary TSV placement mask for one plane, a per-router TSV assignment, and the bottom-layer router that attaches to the base interposer when present.
-- **2.5D complex gene.** A slice of the core permutation and the local-interposer router that attaches to the shared base when present. Each 2D chiplet connects to its local interposer through its bottom-right router.
+- **2.5D complex gene.** `[core_to_router, base_attach_router, chiplet_base_attach_routers]`: a slice of the core permutation, the local-interposer router that attaches to the shared base when present, and one selectable local router per 2D chiplet in range order. Each chiplet attachment projects onto the same position within its footprint on the local interposer. PSO uses personal/global best guidance and random exploration for these choices. Older particles default to bottom-right attachments.
 - **Swarm memory.** Each particle keeps its current state, an ordered mapping swap velocity, and one ordered TSV swap velocity per stack. It also has a personal best snapshot. The swarm keeps the best snapshot found globally.
 
 Initialization samples a random global core permutation, TSV masks, and attachment indices. Before evaluation, repair restores the permutation and legal TSV configuration. For a multi-layer stack the same selected columns span every adjacent-layer interface. Repair aims for two through `max(2, floor(R*C/4))` TSV columns, with pairwise Manhattan distance greater than one. It repairs conflicts and can rebuild the mask with separated positions on a checkerboard. A single-layer stack has no active TSVs.

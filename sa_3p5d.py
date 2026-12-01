@@ -7,6 +7,13 @@ import time
 import json
 import os
 from copy import deepcopy
+
+from interposer_layout import compute_interposer_plan
+from topology_attachments import (
+    chiplet_attach_routers, repair_chiplet_attachments, routing_attachment,
+    serialize_chiplet_attachments, mutate_chiplet_attachment,
+)
+
 try:
     from edge_set_creation import create_edge_set
 except Exception:
@@ -88,46 +95,9 @@ def build_2p5d_interposer(rows, cols, chiplet_specs):
     return {'rows': rows, 'cols': cols, 'chiplets': chiplets}
 
 
-def _pack_footprints_on_square(footprints, side, gap):
-    placements = {}
-    x = 0
-    y = 0
-    row_h = 0
-    for fp in footprints:
-        key = fp['key']
-        w = fp['w']
-        h = fp['h']
-        if w > side or h > side:
-            return None
-        if x > 0 and (x + w > side):
-            y += row_h + gap
-            x = 0
-            row_h = 0
-        if y + h > side:
-            return None
-        placements[key] = (x, y, w, h)
-        x += w + gap
-        row_h = max(row_h, h)
-    return placements
-
-
-def _compute_square_base_plan(footprints, gap):
-    if not footprints:
-        return (0, {})
-    max_w = max((fp['w'] for fp in footprints))
-    max_h = max((fp['h'] for fp in footprints))
-    total_area = sum((fp['w'] * fp['h'] for fp in footprints))
-    side = max(max_w, max_h, int(math.ceil(math.sqrt(total_area))))
-    while True:
-        placements = _pack_footprints_on_square(footprints, side, gap)
-        if placements is not None:
-            return (side, placements)
-        side += 1
-
-
-def _compute_square_local_2p5d_plan(two5d_width, gap):
+def _compute_rectangular_local_2p5d_plan(two5d_width, gap):
     if two5d_width <= 0:
-        return (0, {})
+        return (0, 0, {})
     local_footprints = []
     for c in range(two5d_width):
         local_footprints.append({
@@ -135,7 +105,7 @@ def _compute_square_local_2p5d_plan(two5d_width, gap):
             'w': CHIP_COLS,
             'h': CHIP_ROWS,
         })
-    return _compute_square_base_plan(local_footprints, gap)
+    return compute_interposer_plan(local_footprints, gap)
 
 # Builds the chiplet layout and base interposer grid.
 def build_topology(chip_rows, chip_cols, two5d_width, threeD_height, num_2p5d_units, num_3d_units):
@@ -147,10 +117,10 @@ def build_topology(chip_rows, chip_cols, two5d_width, threeD_height, num_2p5d_un
     routers_per_2d = CHIP_ROWS * CHIP_COLS
     chiplet_layout = []
     next_id = 0
-    local_2p5d_side = 0
+    local_2p5d_rows = local_2p5d_cols = 0
     local_2p5d_placements = {}
     if num_2p5d_units > 0:
-        local_2p5d_side, local_2p5d_placements = _compute_square_local_2p5d_plan(two5d_width, MIN_INTERPOSER_GAP)
+        local_2p5d_rows, local_2p5d_cols, local_2p5d_placements = _compute_rectangular_local_2p5d_plan(two5d_width, MIN_INTERPOSER_GAP)
     num_slots = num_3d_units + num_2p5d_units
     if num_slots <= 0:
         raise ValueError('At least one chiplet unit is required')
@@ -165,13 +135,11 @@ def build_topology(chip_rows, chip_cols, two5d_width, threeD_height, num_2p5d_un
     for i in range(num_2p5d_units):
         footprints.append({
             'key': ('2.5d', i),
-            'w': local_2p5d_side,
-            'h': local_2p5d_side,
+            'w': local_2p5d_cols,
+            'h': local_2p5d_rows,
         })
     if BASE_INTERPOSER_ENABLED:
-        side, placements = _compute_square_base_plan(footprints, MIN_INTERPOSER_GAP)
-        BASE_ROWS = side
-        BASE_COLS = side
+        BASE_ROWS, BASE_COLS, placements = compute_interposer_plan(footprints, MIN_INTERPOSER_GAP)
     else:
         BASE_ROWS = 0
         BASE_COLS = 0
@@ -200,8 +168,8 @@ def build_topology(chip_rows, chip_cols, two5d_width, threeD_height, num_2p5d_un
         chiplet_layout.append({'type': '3d', 'name': f'3D_{i}', 'no_routers': no_routers, 'no_levels': no_levels, 'vl_coord': (vlx, vly), 'range': (start_id, end_id)})
         next_id += no_routers
     for i in range(num_2p5d_units):
-        local_rows = local_2p5d_side
-        local_cols = local_2p5d_side
+        local_rows = local_2p5d_rows
+        local_cols = local_2p5d_cols
         chip_specs = []
         for c in range(two5d_width):
             cs = next_id
@@ -262,21 +230,21 @@ def _local_coords_2d(global_router_id, start_id):
 
 # Resolves router details inside a 2.5D complex.
 def _locate_in_2p5d(global_router_id, base_coord, meta_2p5d):
-    interposer = meta_2p5d['interposer']
-    cols = interposer['cols']
-    rows = interposer['rows']
-    chiplets = interposer['chiplets']
-    for name, spec in chiplets.items():
-        s, e = spec['range']
-        if s <= global_router_id <= e:
-            lx, ly = _local_coords_2d(global_router_id, s)
-            chiplet_to_local_vl = spec['attach_coord']
-            local_br = (cols - 1, rows - 1)
-            global_vl = base_coord
-            return {'type': '2.5d', 'chiplet': name, 'local_coords': (lx, ly), 'chiplet_to_local_interposer_vl': chiplet_to_local_vl, 'local_interposer_bottom_right': local_br, 'local_interposer_to_global_vl': global_vl}
-    raise ValueError(f'Router {global_router_id} not found in any 2.5D chiplet')
+    interposer = meta_2p5d["interposer"]
+    for name, spec in interposer["chiplets"].items():
+        start_id, end_id = spec["range"]
+        if start_id <= global_router_id <= end_id:
+            return {
+                "type": "2.5d",
+                "chiplet": name,
+                "local_coords": _local_coords_2d(global_router_id, start_id),
+                "local_interposer_bottom_right": (interposer["cols"] - 1, interposer["rows"] - 1),
+                "local_interposer_to_global_vl": base_coord,
+                **routing_attachment(name, spec, current_chromosome, CHIP_ROWS, CHIP_COLS),
+            }
+    raise ValueError(f"Router {global_router_id} not found in any 2.5D chiplet")
 
-# Maps a router id to its chiplet type and coordinates.
+
 def locate_router(global_router_id):
     base_coord, meta = _find_stack_for_router(global_router_id)
     if meta is None:
@@ -416,7 +384,7 @@ def _2p5d_to_base_cost(info):
     base_attach_router %= local_area
     ax = base_attach_router % cols
     ay = base_attach_router // cols
-    src_to_br = (abs(CHIP_COLS - 1 - lx) + abs(CHIP_ROWS - 1 - ly)) * INTRACHIP_LATENCY
+    src_to_br = (abs(info["chiplet_attach_coords"][0] - lx) + abs(info["chiplet_attach_coords"][1] - ly)) * INTRACHIP_LATENCY
     br_to_li = VL_LATENCY
     li_to_attach = (abs(att[0] - ax) + abs(att[1] - ay)) * INTERPOSER_LATENCY
     li_attach_to_base = VL_LATENCY
@@ -440,8 +408,8 @@ def calculate_count(src_router, dest_router):
         if s_base == d_base:
             if s['chiplet'] == d['chiplet']:
                 return (abs(sx - dx) + abs(sy - dy)) * INTRACHIP_LATENCY
-            src_to_br = (abs(CHIP_COLS - 1 - sx) + abs(CHIP_ROWS - 1 - sy)) * INTRACHIP_LATENCY
-            dest_to_br = (abs(CHIP_COLS - 1 - dx) + abs(CHIP_ROWS - 1 - dy)) * INTRACHIP_LATENCY
+            src_to_br = (abs(s["chiplet_attach_coords"][0] - sx) + abs(s["chiplet_attach_coords"][1] - sy)) * INTRACHIP_LATENCY
+            dest_to_br = (abs(d["chiplet_attach_coords"][0] - dx) + abs(d["chiplet_attach_coords"][1] - dy)) * INTRACHIP_LATENCY
             s_br_loc = s['chiplet_to_local_interposer_vl']
             d_br_loc = d['chiplet_to_local_interposer_vl']
             br_to_br = (abs(s_br_loc[0] - d_br_loc[0]) + abs(s_br_loc[1] - d_br_loc[1])) * INTERPOSER_LATENCY
@@ -770,7 +738,9 @@ def generate_chromosome_3p5d(chiplet_layout, tsv_list):
             if local_area <= 0:
                 raise ValueError(f"Invalid local interposer size for {chip['name']}: {local_rows}x{local_cols}")
             base_attach_router = random.randrange(local_area)
-            chip_gene = [core_to_router, base_attach_router]
+            chiplet_routers = [random.randrange(CHIP_ROWS * CHIP_COLS)
+                               for _ in chip["interposer"]["chiplets"]]
+            chip_gene = [core_to_router, base_attach_router, chiplet_routers]
         else:
             raise ValueError(f'Unknown chiplet type: {chip_type}')
         chromosome.append(chip_gene)
@@ -778,6 +748,7 @@ def generate_chromosome_3p5d(chiplet_layout, tsv_list):
 
 # Repairs the core-to-router permutation.
 def fix_core_to_router_mapping_3p5d(chromosome, chiplet_layout):
+    repair_chiplet_attachments(chromosome, chiplet_layout, CHIP_ROWS * CHIP_COLS)
     total_routers = sum((chip['no_routers'] for chip in chiplet_layout))
     flat = []
     for chip_idx, chip in enumerate(chiplet_layout):
@@ -1164,10 +1135,7 @@ def perturb_chromosome_sa(chromosome, chiplet_layout, router_coordinates, edge_s
             routers_per_level = no_routers // chip['no_levels']
             child[chip_idx][3] = random.randrange(routers_per_level)
         else:
-            local_rows = chip['interposer']['rows']
-            local_cols = chip['interposer']['cols']
-            local_area = local_rows * local_cols
-            child[chip_idx][1] = random.randrange(local_area)
+            mutate_chiplet_attachment(child[chip_idx], chip, CHIP_ROWS * CHIP_COLS, random)
     elif r < sa_params.ATTACH_MUTATION_PROB + sa_params.TSV_MUTATION_PROB:
         three_d_indices = [i for i, c in enumerate(chiplet_layout) if c['type'] == '3d']
         if three_d_indices:
@@ -1319,10 +1287,11 @@ def run_sa_3p5d(graph_name, chip_rows, chip_cols, two5d_width, threeD_height, nu
             print(f'    TSV assign:   {tsv_assign}')
             print(f'    Base attach router (bottom layer): {base_attach}')
         else:
-            core_to_router, base_attach = best[idx]
+            core_to_router, base_attach = best[idx][:2]
             print(f"  {chip['name']} (2.5D): VL={chip['vl_coord']}, range={chip['range']}")
             print(f'    Core->Router: {core_to_router}')
             print(f'    Base attach router (local interposer): {base_attach}')
+            print(f"    Base attach routers (2D chiplets): {best[idx][2]}")
 
     particle_path = particle_output_path(graph_name)
     write_particle_file(
@@ -1415,7 +1384,7 @@ def _build_simple_particle_entry(chip, gene):
             'tsv_assignment': [int(v) for v in tsv_assign],
         })
     else:
-        core_to_router, base_attach = gene
+        core_to_router, base_attach = gene[:2]
         entry.update({
             'base_attach_router': int(base_attach),
             'core_to_router': [int(v) for v in core_to_router],
@@ -1424,6 +1393,10 @@ def _build_simple_particle_entry(chip, gene):
         if interposer is not None:
             entry['interposer'] = interposer
 
+    if chip["type"] == "2.5d":
+        entry["chiplet_base_attach_routers"] = chiplet_attach_routers(chip, gene, CHIP_ROWS * CHIP_COLS)
+        if interposer is not None:
+            serialize_chiplet_attachments(interposer, chip, gene, CHIP_ROWS, CHIP_COLS)
     return entry
 
 
@@ -1455,8 +1428,8 @@ def write_particle_file(path, graph_name, chip_rows, chip_cols, two5d_width, thr
             'interposer_gap': MIN_INTERPOSER_GAP,
             'chiplet_order': 'all_3d_then_all_2p5d',
             'base_interposer_enabled': BASE_INTERPOSER_ENABLED,
-            'base_shape': 'square' if BASE_INTERPOSER_ENABLED else 'none',
-            'local_2p5d_shape': 'square' if num_2p5d_units > 0 else 'none',
+            'base_shape': 'rectangle' if BASE_INTERPOSER_ENABLED else 'none',
+            'local_2p5d_shape': 'rectangle' if num_2p5d_units > 0 else 'none',
         },
         'chromosome_structure': {
             '3d_gene': [
@@ -1468,6 +1441,7 @@ def write_particle_file(path, graph_name, chip_rows, chip_cols, two5d_width, thr
             '2p5d_gene': [
                 'core_to_router',
                 'base_attach_router',
+                'chiplet_base_attach_routers',
             ],
         },
         'chromosome': best_chromosome,

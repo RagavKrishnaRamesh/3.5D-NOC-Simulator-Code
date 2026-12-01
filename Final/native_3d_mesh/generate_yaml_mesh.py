@@ -198,9 +198,9 @@ def _build_mesh_graph_native_3d(data):
             name = f"C{name_idx}"
             name_idx += 1
             interposer = chip.get("interposer") if isinstance(chip.get("interposer"), dict) else {}
-            local_side, _ = legacy._default_local_2p5d_plan(params, gap)
-            inter_cols = int(interposer.get("cols", local_side))
-            inter_rows = int(interposer.get("rows", local_side))
+            local_rows, local_cols, _ = legacy._default_local_2p5d_plan(params, gap)
+            inter_cols = int(interposer.get("cols", local_cols))
+            inter_rows = int(interposer.get("rows", local_rows))
             if inter_cols <= 0 or inter_rows <= 0:
                 inter_cols = max(1, chip_cols * max(two5d_width, 1))
                 inter_rows = max(1, chip_rows)
@@ -236,9 +236,7 @@ def _build_mesh_graph_native_3d(data):
                 order.append(child_name)
                 ax, ay = spec["attach_coord"]
                 inter_router = legacy._router_id_from_coord(ax, ay, inter_cols)
-                local_x = chip_cols - 1
-                local_y = chip_rows - 1
-                chip_router = local_y * chip_cols + local_x
+                chip_router = int(spec["base_attach_router"])
                 edges.append({
                     "parent": name,
                     "child": child_name,

@@ -28,6 +28,7 @@ Replace `ALL` with `PSO`, `PSO_DP`, or `PSO_DP_MT` to run a single variant. Pass
 
 - `--graph` accepts a benchmark number or name from `../Graphs/`, or a graph file path. Use repeated `--graph` arguments for graphs that share dimensions. A graph file starts with the core count and contains a square bandwidth matrix. `INF` marks absent edges.
 - `--chiprows` and `--chipcols` specify one plane. `--threedheight` is the number of planes per 3D stack, and `--two5dwidth` is the number of planar chiplets per 2.5D complex. Capacity is `chiprows * chipcols * (threedheight * num3d + two5dwidth * num2p5d)` and must cover the graph's core count.
+- Base and local interposers size their rows and columns independently. The planner selects the smallest-area shelf layout that fits the footprints and required spacing, with compactness breaking ties. Two `2 x 2` chiplets with a one-cell gap use a `2 x 5` local interposer.
 - `--mode random` uses REDELF-based TSV assignment and is the default. `--mode elevator` uses elevator-first assignment.
 - `--seed` sets the optimizer seed. `--sim-seed` sets the simulator seed and defaults to the supplied optimizer seed. With both omitted, the optimizer and simulator use time-based seeds.
 - `--native-3d-mesh` emits one native mesh per 3D stack with sparse internal TSVs. The default emits one planar mesh per layer with explicit vertical links between layers. Both modes use the project's Noxim binary.
@@ -65,6 +66,14 @@ python pso_dp_multithreaded.py Graph3 2 2 1 2 0 1 12 8 1 --seed 10 --parallel-wo
 ```
 
 The two DP optimizer entry points also accept `--no-fitness-cache` to disable whole-particle result reuse. Per-particle route DP remains active.
+
+Each 2.5D gene is `[core_to_router, base_attach_router, chiplet_base_attach_routers]`.
+The final list contains one selectable router per 2D chiplet, ordered by its
+router range. Router IDs are local row-major indices, `y * chipcols + x`.
+The choices affect optimizer routing costs and both YAML topology modes.
+The readable JSON includes the list and each subchiplet's `base_attach_router`,
+`footprint_origin`, and projected interposer `attach_coord`. Older particles
+retain their saved dimensions and bottom-right chiplet attachments.
 
 To regenerate simulator inputs and rerun Noxim from an existing particle, use `run_simulator.py`. To regenerate Excel from a CSV, use `csv_to_excel_results.py`. A three-CSV export accepts the files in PSO, PSO_DP, and PSO_DP_MT order and requires `-o` for the comparison workbook name.
 

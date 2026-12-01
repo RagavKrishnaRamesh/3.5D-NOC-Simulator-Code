@@ -1,8 +1,10 @@
 import json
 import re
 import sys
-import math
 from pathlib import Path
+
+from interposer_layout import compute_interposer_plan, pack_footprints
+from topology_attachments import attachment_coordinates
 
 N_VIRTUAL_CHANNELS = 2
 
@@ -253,50 +255,6 @@ def _norm_chip_type(value):
     raise ValueError(f"Unsupported chip type '{value}'")
 
 
-def _pack_footprints_on_square(footprints, side, gap):
-    placements = {}
-    x = 0
-    y = 0
-    row_h = 0
-
-    for fp in footprints:
-        key = fp["key"]
-        w = int(fp["w"])
-        h = int(fp["h"])
-        if w > int(side) or h > int(side):
-            return None
-
-        if x > 0 and x + w > int(side):
-            y += row_h + int(gap)
-            x = 0
-            row_h = 0
-
-        if y + h > int(side):
-            return None
-
-        placements[key] = (x, y, w, h)
-        x += w + int(gap)
-        row_h = max(row_h, h)
-
-    return placements
-
-
-def _compute_square_plan(footprints, gap):
-    if not footprints:
-        return 0, {}
-
-    max_w = max(int(fp["w"]) for fp in footprints)
-    max_h = max(int(fp["h"]) for fp in footprints)
-    total_area = sum(int(fp["w"]) * int(fp["h"]) for fp in footprints)
-    side = max(max_w, max_h, int(math.ceil(math.sqrt(total_area))))
-
-    while True:
-        placements = _pack_footprints_on_square(footprints, side, gap)
-        if placements is not None:
-            return int(side), placements
-        side += 1
-
-
 def _local_2p5d_footprints(params):
     chip_rows = int(params["chip_rows"])
     chip_cols = int(params["chip_cols"])
@@ -312,62 +270,48 @@ def _local_2p5d_footprints(params):
 
 
 def _default_local_2p5d_plan(params, gap):
-    return _compute_square_plan(_local_2p5d_footprints(params), gap)
+    return compute_interposer_plan(_local_2p5d_footprints(params), gap)
+
+
+def _default_base_plan(params, gap):
+    local_rows, local_cols, _ = _default_local_2p5d_plan(params, gap)
+    footprints = [
+        {"key": ("3d", index), "w": int(params["chip_cols"]), "h": int(params["chip_rows"])}
+        for index in range(int(params["num_3d_units"]))
+    ] + [
+        {"key": ("2.5d", index), "w": local_cols, "h": local_rows}
+        for index in range(int(params["num_2p5d_units"]))
+    ]
+    if len(footprints) == 1:
+        footprint = footprints[0]
+        return 0, 0, {footprint["key"]: (0, 0, footprint["w"], footprint["h"])}
+    return compute_interposer_plan(footprints, gap)
 
 
 def _base_dims_from_params(params, gap):
-    num_slots = int(params["num_3d_units"]) + int(params["num_2p5d_units"])
-    slot_stride = int(gap) + 1
-    cols = max(4, 2 + max(num_slots - 1, 0) * slot_stride)
-    rows = 4
+    rows, cols, _ = _default_base_plan(params, gap)
     return rows, cols
 
 
 def _infer_layout_from_params(params, base_cols, gap):
-    chip_rows = int(params["chip_rows"])
-    chip_cols = int(params["chip_cols"])
-    two5d_width = int(params["two5d_width"])
-    threeD_height = int(params["threeD_height"])
-    num_3d_units = int(params["num_3d_units"])
-    num_2p5d_units = int(params["num_2p5d_units"])
-
-    routers_per_2d = chip_rows * chip_cols
-    slot_stride = int(gap) + 1
-    x = int(gap)
-    next_id = 0
+    plane_size = int(params["chip_rows"]) * int(params["chip_cols"])
+    _, _, placements = _default_base_plan(params, gap)
     layout = []
-
-    for i in range(num_3d_units):
-        no_routers = routers_per_2d * threeD_height
-        start_id = next_id
-        end_id = next_id + no_routers - 1
-        layout.append({
-            "type": "3d",
-            "name": f"3D_{i}",
-            "vl_coord": [x, 1],
-            "range": [start_id, end_id],
-            "no_routers": no_routers,
-            "no_levels": threeD_height,
-        })
-        next_id += no_routers
-        x += slot_stride
-
-    for i in range(num_2p5d_units):
-        no_routers = routers_per_2d * two5d_width
-        start_id = next_id
-        end_id = next_id + no_routers - 1
-        if x >= base_cols:
-            x = int(gap)
-        layout.append({
-            "type": "2.5d",
-            "name": f"2p5D_{i}",
-            "vl_coord": [x, 3],
-            "range": [start_id, end_id],
-            "no_routers": no_routers,
-        })
-        next_id += no_routers
-        x += slot_stride
-
+    next_id = 0
+    for chip_type, count, size, prefix in (
+        ("3d", int(params["num_3d_units"]), int(params["threeD_height"]), "3D"),
+        ("2.5d", int(params["num_2p5d_units"]), int(params["two5d_width"]), "2p5D"),
+    ):
+        for index in range(count):
+            x, y, width, height = placements[(chip_type, index)]
+            routers = plane_size * size
+            entry = {"type": chip_type, "name": f"{prefix}_{index}",
+                     "vl_coord": [x + width - 1, y + height - 1] if base_cols > 0 else [0, 0],
+                     "range": [next_id, next_id + routers - 1], "no_routers": routers}
+            if chip_type == "3d":
+                entry["no_levels"] = size
+            layout.append(entry)
+            next_id += routers
     return layout
 
 
@@ -403,7 +347,10 @@ def _extract_chromosome(data):
                 return None
         else:
             if all(k in chip for k in ("core_to_router", "base_attach_router")):
-                genes.append([chip["core_to_router"], chip["base_attach_router"]])
+                gene = [chip["core_to_router"], chip["base_attach_router"]]
+                if "chiplet_base_attach_routers" in chip:
+                    gene.append(chip["chiplet_base_attach_routers"])
+                genes.append(gene)
             else:
                 return None
     return genes
@@ -477,6 +424,12 @@ def _attach_genes_to_layout(layout, chromosome, data):
                 entry["core_to_router"] = [int(v) for v in raw.get("core_to_router", [])]
                 entry["base_attach_router"] = int(raw.get("base_attach_router", 0))
 
+            routers = gene[2] if gene is not None and len(gene) > 2 else raw.get("chiplet_base_attach_routers")
+            if routers is not None:
+                if len(routers) != int(data["params"]["two5d_width"]):
+                    raise ValueError("Expected one base attachment router per 2D chiplet")
+                entry["chiplet_base_attach_routers"] = [int(router) for router in routers]
+
         out.append(entry)
 
     return out
@@ -485,48 +438,40 @@ def _attach_genes_to_layout(layout, chromosome, data):
 def _build_subchip_specs_2p5d(chip, params, gap):
     chip_rows = int(params["chip_rows"])
     chip_cols = int(params["chip_cols"])
-    two5d_width = int(params["two5d_width"])
-    routers_per_2d = chip_rows * chip_cols
-
-    interposer = chip.get("interposer") if isinstance(chip.get("interposer"), dict) else {}
-    subchiplets = interposer.get("chiplets") if isinstance(interposer.get("chiplets"), dict) else None
-    specs = []
-
+    count = int(params["two5d_width"])
+    plane_size = chip_rows * chip_cols
+    interposer = chip.get("interposer") or {}
+    local_rows, local_cols, placements = _default_local_2p5d_plan(params, gap)
+    rows, cols = int(interposer.get("rows", local_rows)), int(interposer.get("cols", local_cols))
+    subchiplets = interposer.get("chiplets")
     if subchiplets:
-        for sub_name, spec in sorted(subchiplets.items(), key=lambda kv: kv[1]["range"][0]):
-            s, e = spec["range"]
-            attach = spec.get("attach_coord")
-            if attach is None:
-                attach = [chip_cols - 1, chip_rows - 1]
-            specs.append({
-                "name": sub_name,
-                "range": [int(s), int(e)],
-                "attach_coord": [int(attach[0]), int(attach[1])],
-            })
-        return specs
-
-    local_side, placements = _default_local_2p5d_plan(params, gap)
-    rows = int(interposer.get("rows", local_side))
-    cols = int(interposer.get("cols", local_side))
-    if rows > 0 and cols > 0 and rows == cols:
-        fixed = _pack_footprints_on_square(_local_2p5d_footprints(params), rows, gap)
-        if fixed is not None:
-            placements = fixed
-
-    start_id = int(chip["range"][0])
-    for c in range(two5d_width):
-        s = start_id + c * routers_per_2d
-        e = s + routers_per_2d - 1
-        if c in placements:
-            px, py, pw, ph = placements[c]
-            attach = [int(px + pw - 1), int(py + ph - 1)]
-        else:
-            attach = [(c + 1) * chip_cols - 1, chip_rows - 1]
-        specs.append({
-            "name": f"{chip.get('name', '2p5D')}_C{c}",
-            "range": [int(s), int(e)],
-            "attach_coord": attach,
-        })
+        sources = sorted(subchiplets.items(), key=lambda item: item[1]["range"][0])
+    else:
+        if (rows, cols) != (local_rows, local_cols):
+            placements = pack_footprints(_local_2p5d_footprints(params), rows, cols, gap)
+            if placements is None:
+                raise ValueError(f"2.5D chiplets do not fit on the {rows}x{cols} local interposer")
+        sources = []
+        for index in range(count):
+            x, y, width, height = placements[index]
+            start = int(chip["range"][0]) + index * plane_size
+            sources.append((f"{chip.get('name', '2p5D')}_C{index}", {
+                "range": [start, start + plane_size - 1],
+                "attach_coord": [x + width - 1, y + height - 1],
+            }))
+    selected = chip.get("chiplet_base_attach_routers")
+    if selected is not None and len(selected) != len(sources):
+        raise ValueError("Expected one base attachment router per 2D chiplet")
+    specs = []
+    for index, (name, spec) in enumerate(sources):
+        router = int(selected[index] if selected is not None else spec.get("base_attach_router", plane_size - 1))
+        if not 0 <= router < plane_size:
+            raise ValueError(f"2D chiplet attachment router {router} is outside its {chip_rows}x{chip_cols} mesh")
+        _, projected = attachment_coordinates(spec, router, chip_rows, chip_cols)
+        if not (0 <= projected[0] < cols and 0 <= projected[1] < rows):
+            raise ValueError(f"2D chiplet attachment {projected} is outside the {rows}x{cols} interposer")
+        specs.append({"name": name, "range": list(spec["range"]),
+                      "attach_coord": list(projected), "base_attach_router": router})
     return specs
 
 
@@ -678,9 +623,9 @@ def _build_mesh_graph(data):
             name = f"C{name_idx}"
             name_idx += 1
             interposer = chip.get("interposer") if isinstance(chip.get("interposer"), dict) else {}
-            local_side, _ = _default_local_2p5d_plan(params, gap)
-            inter_cols = int(interposer.get("cols", local_side))
-            inter_rows = int(interposer.get("rows", local_side))
+            local_rows, local_cols, _ = _default_local_2p5d_plan(params, gap)
+            inter_cols = int(interposer.get("cols", local_cols))
+            inter_rows = int(interposer.get("rows", local_rows))
             if inter_cols <= 0 or inter_rows <= 0:
                 inter_cols = max(1, chip_cols * max(two5d_width, 1))
                 inter_rows = max(1, chip_rows)
@@ -716,9 +661,7 @@ def _build_mesh_graph(data):
                 order.append(child_name)
                 ax, ay = spec["attach_coord"]
                 inter_router = _router_id_from_coord(ax, ay, inter_cols)
-                local_x = chip_cols - 1
-                local_y = chip_rows - 1
-                chip_router = local_y * chip_cols + local_x
+                chip_router = int(spec["base_attach_router"])
                 edges.append({
                     "parent": name,
                     "child": child_name,

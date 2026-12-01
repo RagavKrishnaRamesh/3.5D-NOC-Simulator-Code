@@ -45,7 +45,7 @@ We started with a placement question. Given an application graph, where should w
 We implemented three search methods and built a pipeline to test the resulting placements in Noxim. Particle swarm optimization (PSO) gave the lowest communication cost in 61 of 68 comparisons with the genetic algorithm and simulated annealing. We kept it as the baseline, then added caching and threaded evaluation to reduce the runtime. We also tested whether Q-learning could find better placements by trying an extra move.
 
 \vspace{3mm}
-\tableofcontents
+{\small\setlength{\parskip}{0pt}\tableofcontents}
 
 \clearpage
 \section{The network and the particle}
@@ -100,7 +100,7 @@ For instance, one four-layer stack and one four-chiplet group, each using \(2\ti
 \clearpage
 \subsection{An actual starting particle}
 
-In PSO, a \emph{particle} is one candidate design. It stores where tasks sit, which TSV columns are installed, which TSV each router uses, and where each unit connects to the base. GA calls the same kind of design a chromosome.
+In PSO, a \emph{particle} is one candidate design. It stores where tasks sit, which TSV columns are installed, which TSV each router uses, and where each unit connects to the base. It now also selects the attachment router on each planar chiplet in a 2.5D complex. GA calls the same kind of design a chromosome.
 
 Here is a particle from the baseline PSO generator with seed 10 and elevator-first assignment. Graph 2 has 12 tasks. We gave it eight slots in a \(2\times2\times2\) stack and four in one planar chiplet. This is the \code{chromosome} field of the generated JSON, after the initial repair and before the first search move.
 
@@ -116,7 +116,8 @@ Here is a particle from the baseline PSO generator with seed 10 and elevator-fir
     ],
     [
       [2, 4, 8, 11],
-      0
+      0,
+      [3]
     ]
   ]
 }
@@ -125,7 +126,7 @@ Here is a particle from the baseline PSO generator with seed 10 and elevator-fir
 
 The first block is the stack. Its first list places task 9 at router 0, task 0 at router 1, and so on. The second list puts TSVs at planar positions 0 and 3. These send traffic between routers \(0\leftrightarrow4\) and \(3\leftrightarrow7\) across the two layers. In the third list, the 0 at index 1 tells router 1 to use TSV router 0 when changing layers. The final value, 2, is the stack's bottom-layer attachment router.
 
-The second block places tasks 2, 4, 8, and 11 on the planar chiplet. The 0 after the list selects local interposer router 0 as the attachment. The JSON metadata records a \(5\times5\) shared base and the base-side connection points at \((1,1)\) and \((4,1)\).
+The second block places tasks 2, 4, 8, and 11 on the planar chiplet. The 0 after the mapping selects local interposer router 0 for the connection to the shared base. The final list, \([3]\), selects router 3 on the individual planar chiplet for its connection to the local interposer. This router happens to be the bottom-right corner in this example; the search can choose any valid router. The updated JSON metadata records a \(2\times5\) shared base and the base-side connection points at \((1,1)\) and \((4,1)\).
 
 We repair each design at initialization and after a move. The repair keeps each task ID in exactly one slot, checks the number and spacing of the TSV columns, and gives every router a valid TSV on its own layer. A router with a TSV selects itself. Attachment indices also stay within the relevant router range.
 
@@ -264,9 +265,9 @@ The generator inverts the particle's placement list to find the slot that holds 
 
 \subsection{Sizing the interposers}
 
-We made the base interposer depend on the units in the design. The layout builder places the unit footprints on a square grid, with a fixed spacing between them, and grows the grid until all footprints fit. It also sizes the local interposer for a group of planar chiplets. The particle records the dimensions and connection points so the optimizer, YAML generator, and traffic generator use the same geometry.
+Base and local interposers originally used square grids. They now use dynamically sized rectangles. The planner keeps footprint orientations and required spacing, searches shelf layouts, and selects the smallest area among those layouts. Equal-area layouts prefer the shorter longest side. Two \(2\times2\) chiplets with a one-position gap fit on a \(2\times5\) local interposer. The particle records dimensions and connections so optimization and simulation use the same geometry.
 
-When there is one stack, we omit the base. This keeps extra routers and links out of the pure 3D energy comparison. For a mixed design, we connect each stack's bottom attachment or each 2.5D group's local attachment to the appropriate base router.
+A single unit has no shared base; a single 2.5D complex retains its local interposer. Multiple units connect through their stack-bottom or local-interposer attachments. Each planar chiplet now also has a selectable attachment router, projected onto its local-interposer footprint. The modeled route costs and exported links follow these choices.
 
 \subsection{Getting runs ready in batches}
 
@@ -400,6 +401,70 @@ python3 run_pipeline.py --algorithm ALL --graph 3 \
 The command produces a CSV and Excel workbook for each variant and one Excel workbook comparing all three. To run just one version, replace \code{ALL} with its name. The \path{Final/README.md} describes the output locations and how to repeat just the simulation or Excel export. The theory guide in \path{Final/PSO.pdf} gives the detailed update and evaluation rules.
 
 We checked the packaged pipeline on Graphs 3 and 4. The project tests cover TSV validity, directional variance, cache reuse, consistent results across worker counts, and Q-table capacity.
+
+\clearpage
+\section{Constraints and scope of the current work}
+
+Some restrictions define a legal particle. Others are assumptions in the model or limits of the experiments. We separate them here so that a valid design is not mistaken for a design already validated under every physical or workload condition.
+
+\subsection{Topology, capacity, and task mapping}
+
+The plane dimensions \(R,C\), stack height \(H\), and number of planar chiplets per complex \(W\) are positive integers. The unit counts are non-negative integers with \(n_{\mathrm{3D}}+n_{\mathrm{2.5D}}\geq1\). The current parameterization uses the same \(R\times C\) footprint for all planar chiplets and stack layers, the same height for all stacks, and the same width for all 2.5D complexes in a run. These values remain fixed while a particle is optimized.
+
+The task count cannot exceed \(RC(Hn_{\mathrm{3D}}+Wn_{\mathrm{2.5D}})\). The mapping is a permutation: each task ID appears exactly once, one task occupies each used slot, and spare slots contain distinct placeholder IDs with no application traffic. Interposer routers do not add task capacity. Router IDs and coordinates must agree across the particle, topology, and traffic table; local numbering is zero-based and row-major.
+
+\subsection{Interposer footprints and attachment routers}
+
+Footprints must remain inside their interposers and cannot overlap. The default gap is one empty grid position between footprints. Rectangular interposers are now supported, but the planner retains each footprint's orientation and uses shelf packing; it does not search every possible floorplan or guarantee a globally minimum physical area. A shared base is present only when more than one unit is connected.
+
+A stack's base attachment must lie on its bottom layer, with index \(0\leq a<RC\). Each planar chiplet in a 2.5D complex has one attachment index in the same range. A complex's connection to the shared base uses a valid router on its local interposer. Every projected connection must remain in bounds. The current hierarchy gives each planar chiplet one local-interposer connection and each unit one shared-base connection when the base exists; redundant attachment links are not search variables.
+
+\subsection{TSV placement, assignment, and routing}
+
+For a stack with more than one layer, the binary TSV mask contains \(RC\) entries and selects \(K\) columns satisfying
+\[
+2\leq K\leq\max\!\left(2,\left\lfloor0.25RC\right\rfloor\right).
+\]
+Two selected positions must have Manhattan distance greater than one. Diagonal positions can therefore be legal. The same columns span all adjacent-layer interfaces in that stack; independently placed links at each interface are outside this representation. A footprint that cannot hold the required separated columns is rejected. A single-layer stack has no internal TSVs.
+
+Each router's assignment must select an installed TSV on its own layer, and a TSV router selects itself. Elevator-first and REDELF random assignment use the selection rules described earlier. The target of roughly \(\lceil RC/K\rceil\) assignments per TSV is a balancing preference, not a guaranteed hard traffic or occupancy limit. If native forwarding would cycle, repair replaces the affected layer's assignments with nearest-TSV choices. The comparisons hold the hierarchical depth-first routing setup fixed, with two virtual channels; arbitrary routing policies are not jointly optimized with the particle.
+
+\subsection{Objective, computation, and experimental coverage}
+
+The objective gives normalized communication cost and directional TSV variance equal weight. Its planar, interposer, and vertical hop latencies are fixed model constants. Queueing delay, throughput, and energy are measured afterwards in Noxim rather than imposed as hard bounds during search. Thermal limits, manufacturing yield, detailed wire lengths, and package area or power budgets are not enforced by the current objective.
+
+The workload is a fixed weighted graph with finite, non-negative traffic weights. The optimizer's standard edge extractor reads the upper triangle of the matrix. A directed traffic-table option does not by itself make the optimizer account for the full directed matrix, so asymmetric applications require aligned preprocessing. Search uses a finite population and iteration or stagnation limit and offers no guarantee of a global optimum. Cached evaluations are reusable only for the same complete particle and evaluation context. Threaded evaluation keeps topology fixed during a run.
+
+The mixed experiments reported here used one 2.5D complex and one 3D complex; the pure 3D comparisons used a single stack. Although the topology builder accepts other unit counts, we have not established their optimization quality or simulation scalability through these experiments. The Q-table capacity sweep also used one graph and seed. The reported numerical comparisons have not been rerun with rectangular interposers and selectable planar-chiplet attachments, so those extensions do not establish new performance gains here. These limits matter when extending the conclusions to other workloads.
+
+\clearpage
+\section{Future work}
+
+\subsection{Rerun all codes with updated 2.5D attachment routers}
+
+We should run every optimizer implementation with the updated base attachment router on each individual planar chiplet in a 2.5D complex. This includes GA, SA, ASA, baseline PSO, DP and threaded PSO, and the Q-learning variants. Both the root and \path{Final/} pipelines should regenerate particles, topology YAML, and traffic tables before repeating the Noxim measurements. Matched runs with fixed corner attachments and selectable attachments should use the same graphs, geometry, search budgets, and seeds under both TSV assignment modes. We would compare communication cost, TSV variance, optimizer time, delay, throughput, and energy to measure the effect of the new attachment choices across all implementations.
+
+\subsection{Optimize the number and mix of complexes}
+
+We would first extend the mixed study beyond one 2.5D complex and one 3D complex. A controlled sweep should vary \(n_{\mathrm{2.5D}}\) and \(n_{\mathrm{3D}}\), including pure 2.5D, pure 3D, and systems with several of each. Comparisons should preserve task capacity or impose common area, power, and TSV budgets so that adding hardware does not give a design an uncontrolled advantage.
+
+The next step is to make the counts design variables. An outer search could choose the number of units, their widths and heights, and the interposer plan, while an inner PSO maps tasks and selects TSVs and attachments. Alternatively, a variable-length particle could add or remove a unit and then repair capacity, task placement, ID ranges, and connections. This would choose a topology for an application before deployment; it would not assume that fabricated complexes can be created or removed while packets are running.
+
+Different topology sizes also change the cost normalization. We should compare absolute communication cost and hardware cost using common references or a Pareto analysis, rather than rank designs only by separately normalized fitness values.
+
+\subsection{Neural networks and other machine learning methods}
+
+A neural surrogate could predict communication cost, TSV imbalance, or simulator measurements from an application graph and a candidate design. A graph neural network is a possible way to represent tasks, traffic edges, routers, and physical links. The predictor could screen proposals cheaply, with exact evaluation retained for promising or uncertain candidates and for the final reported design. Its training data could come from existing optimizer and Noxim runs, supplemented by deliberately sampled valid designs.
+
+We would also compare non-neural methods such as tree-based regression and Bayesian optimization for selecting topology dimensions, PSO parameters, or candidate designs. For sequential decisions, deep reinforcement learning could replace exact-particle Q-table lookup with a policy or value model that shares information across related states. Such a policy could propose task swaps, TSV changes, attachment moves, or an outer topology choice. Every proposal would still pass the same legality checks and repair rules.
+
+These are proposed extensions, not measured improvements. Training and testing should use separate graphs and workload families to test generalization. Comparisons should include training cost, inference time, prediction error, and final simulator results, alongside PSO and tabular Q-learning under equal evaluation or wall-time budgets.
+
+\subsection{Broaden the physical model and validation}
+
+After validating the updated attachments and rectangular interposers, we would study heterogeneous footprints, independent TSV layouts at different interfaces, and multiple attachment links. Area, thermal behavior, link length, reliability, and power could become explicit constraints or additional objectives. Workloads with asymmetric or changing traffic would require matching optimizer inputs and simulation traffic, with remapping overhead included when evaluating adaptation.
+
+Finally, repeated seeds and larger multi-complex networks should establish variability and scaling. The simulator energy gap needs matched traffic, warm-up and measurement windows, and power settings, followed by separate reports of idle energy and energy per delivered flit. Equal-budget comparisons of learned search, serial DP, and parallel evaluation would show where additional solution quality or runtime savings persist.
 
 \section{Results and code}
 
